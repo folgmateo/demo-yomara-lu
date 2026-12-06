@@ -2,6 +2,7 @@
 import { FrameSeq } from './frames.js';
 
 const $ = (s, r = document) => r.querySelector(s);
+const idle = () => new Promise((r) => (window.requestIdleCallback ? requestIdleCallback(r, { timeout: 800 }) : setTimeout(r, 50)));
 const root = document.documentElement;
 const RM = root.classList.contains('rm');
 const preloader = $('.preloader');
@@ -26,14 +27,14 @@ function init() {
     lenis = new window.Lenis({ lerp: 0.1 });
     lenis.on('scroll', ScrollTrigger.update);
     gsap.ticker.add((t) => lenis.raf(t * 1000));
-    gsap.ticker.lagSmoothing(0);
+    gsap.ticker.lagSmoothing(500, 33);
   }
   const scrollToY = (y) => (lenis ? lenis.scrollTo(y, { duration: 1.1 }) : window.scrollTo({ top: y, behavior: 'smooth' }));
 
   /* ---------- HERO: secuencia de video sincronizada con el scroll ---------- */
   const pad = (n) => String(n).padStart(3, '0');
   const heroSet = () => (matchMedia('(orientation: portrait)').matches ? 'hero-m' : 'hero-d');
-  const heroSeq = new FrameSeq($('.hero__canvas'), 97, (i) => `assets/frames/${heroSet()}/f${pad(i + 1)}.webp`, small ? 1.5 : 2);
+  const heroSeq = new FrameSeq($('.hero__canvas'), 97, (i) => `assets/frames/${heroSet()}/f${pad(i + 1)}.webp`, small ? 1.25 : 1.5, small ? 2 : 3);
   heroSeq.load();
   matchMedia('(orientation: portrait)').addEventListener('change', () => heroSeq.reset());
 
@@ -47,7 +48,7 @@ function init() {
     defaults: { ease: 'none' },
     scrollTrigger: {
       trigger: '.hero', start: 'top top', end: () => '+=' + H() * (small ? 2 : 2.5),
-      pin: '.hero__stage', scrub: 0.6, invalidateOnRefresh: true,
+      pin: '.hero__stage', scrub: 0.4, invalidateOnRefresh: true,
     },
   });
   heroTl
@@ -61,11 +62,10 @@ function init() {
 
   /* ---------- SERVICIOS: profundidad (tilt con puntero fino + parallax interno) ---------- */
   const mm = gsap.matchMedia();
-  document.querySelectorAll('.card__media img').forEach((img) => {
-    gsap.fromTo(img, { yPercent: -6 }, {
-      yPercent: 6, ease: 'none',
-      scrollTrigger: { trigger: img.closest('.card'), start: 'top bottom', end: 'bottom top', scrub: true },
-    });
+  // Un solo trigger para todo el grupo de tarjetas (antes uno por tarjeta).
+  gsap.fromTo('.card__media img', { yPercent: -6 }, {
+    yPercent: 6, ease: 'none',
+    scrollTrigger: { trigger: '.cards', start: 'top bottom', end: 'bottom top', scrub: 0.3 },
   });
   mm.add('(pointer: fine) and (min-width: 768px)', () => {
     const off = [];
@@ -92,13 +92,13 @@ function init() {
   setupProducts({ gsap, ScrollTrigger, small, H, scrollToY });
 
   /* ---------- RITUAL: segundo video sincronizado ---------- */
-  const velaSeq = new FrameSeq($('.ritual__canvas'), 73, (i) => `assets/frames/vela/f${pad(i + 1)}.webp`, small ? 1.5 : 2);
+  const velaSeq = new FrameSeq($('.ritual__canvas'), 73, (i) => `assets/frames/vela/f${pad(i + 1)}.webp`, small ? 1.25 : 1.5, small ? 2 : 3);
   const vs = { f: 0 };
   gsap.timeline({
     defaults: { ease: 'none' },
     scrollTrigger: {
       trigger: '.ritual__stage', start: 'top top', end: () => '+=' + H() * 1.5,
-      pin: true, scrub: 0.5, invalidateOnRefresh: true,
+      pin: true, scrub: 0.4, invalidateOnRefresh: true,
     },
   }).to(vs, { f: 72, duration: 1, onUpdate: () => velaSeq.show(vs.f) });
   const io = new IntersectionObserver(([e]) => { if (e.isIntersecting) { velaSeq.load(); io.disconnect(); } }, { rootMargin: '200% 0px' });
@@ -123,9 +123,16 @@ function setupProducts({ gsap, ScrollTrigger, small, H, scrollToY }) {
     };
   });
   const N = items.length;
+  // El contexto de la detección es el que usará Three.js (crear otro en pleno scroll cuesta cientos de ms).
+  const glCanvas = document.createElement('canvas');
   let gl = null;
-  try { const c = document.createElement('canvas'); gl = c.getContext('webgl2') || c.getContext('webgl'); } catch (e) { gl = null; }
-  if (!gl) return; // sin WebGL: queda la cuadrícula HTML
+  try {
+    gl = glCanvas.getContext('webgl2', {
+      alpha: false, depth: true, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false,
+      antialias: !small && (window.devicePixelRatio || 1) <= 1, powerPreference: 'high-performance',
+    });
+  } catch (e) { gl = null; }
+  if (!gl) return; // sin WebGL2 (Three.js lo exige): queda la cuadrícula HTML
 
   stage.hidden = false;
   const state = { target: 0, idx: -1 };
@@ -172,14 +179,25 @@ function setupProducts({ gsap, ScrollTrigger, small, H, scrollToY }) {
     if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
   });
 
+  // Al primer scroll: modulepreload de three (descarga + compilación fuera del hilo principal),
+  // para que el import de abajo solo evalúe y no meta un long task en mitad del scroll.
+  addEventListener('scroll', () => idle().then(() => {
+    for (const f of ['./vendor/three.module.min.js', './ring.js']) {
+      const l = document.createElement('link');
+      l.rel = 'modulepreload';
+      l.href = new URL(f, import.meta.url).href;
+      document.head.appendChild(l);
+    }
+  }), { once: true, passive: true });
+
   // Three.js solo cuando la sección se acerca.
   let scene = null;
   const io = new IntersectionObserver(([e]) => {
     if (!e.isIntersecting) return;
     io.disconnect();
     Promise.all([import('./vendor/three.module.min.js'), import('./ring.js')])
-      .then(([THREE, { createRing }]) => { scene = createRing(THREE, { mount: $('.p360__gl', stage), items, small, state, gsap }); })
+      .then(([THREE, { createRing }]) => idle().then(() => { scene = createRing(THREE, { mount: $('.p360__gl', stage), canvas: glCanvas, context: gl, items, small, state, gsap }); }))
       .catch((err) => { console.warn('360 no disponible, se muestra la cuadrícula:', err); st.kill(); stage.hidden = true; ScrollTrigger.refresh(); });
-  }, { rootMargin: '150% 0px' });
+  }, { rootMargin: '250% 0px' });
   io.observe(stage);
 }

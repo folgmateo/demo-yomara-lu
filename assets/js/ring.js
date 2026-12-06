@@ -1,9 +1,13 @@
 // Anillo 360° de productos reales (Three.js). Render bajo demanda desde gsap.ticker.
-export function createRing(THREE, { mount, items, small, state, gsap }) {
+// Perf: texturas pre-renderizadas (card-<slug>-<W>.webp) decodificadas fuera del hilo principal y
+// subidas a la GPU de a una por frame; tarjeta + reflejo en una sola malla (12 draw calls en vez de 24);
+// pétalos animados en el vertex shader (sin reescribir buffers).
+export function createRing(THREE, { mount, canvas, context, items, small, state, gsap }) {
   const N = items.length;
   const FOG = 0x1f3329;
-  const renderer = new THREE.WebGLRenderer({ antialias: !small, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, small ? 1.5 : 2));
+  const dpr = window.devicePixelRatio || 1;
+  const renderer = new THREE.WebGLRenderer({ canvas, context }); // contexto ya creado en main.js (sin AA salvo escritorio dpr 1)
+  renderer.setPixelRatio(Math.min(dpr, small ? 1 : 1.5));
   renderer.setClearColor(FOG, 1);
   mount.appendChild(renderer.domElement);
 
@@ -27,62 +31,104 @@ export function createRing(THREE, { mount, items, small, state, gsap }) {
   );
   floor.rotation.x = -Math.PI / 2;
   floor.position.y = -Hc / 2 - 0.02;
+  floor.matrixAutoUpdate = false;
+  floor.updateMatrix();
   scene.add(floor);
 
-  // Degradado para el reflejo (fuerte junto a la base de la tarjeta).
-  const fadeTex = new THREE.CanvasTexture(linear(8, 128, 'rgb(0,0,0)', 'rgb(150,150,150)'));
+  // Tarjeta + reflejo en una geometría: el reflejo es un quad invertido debajo, con alfa por vértice
+  // (equivale al antiguo alphaMap en degradado 0→150/255 × opacidad .32).
+  const RA = 0.32 * 150 / 255, y0 = -Hc / 2 - 0.06 - Hc / 2 - Hc / 2; // base del reflejo
+  const geo = new THREE.BufferGeometry();
+  const x = W / 2, top = Hc / 2, bot = -Hc / 2, rTop = -Hc / 2 - 0.06;
+  geo.setAttribute('position', new THREE.Float32BufferAttribute([
+    -x, bot, 0, x, bot, 0, x, top, 0, -x, top, 0, // tarjeta
+    -x, y0, 0, x, y0, 0, x, rTop, 0, -x, rTop, 0, // reflejo
+  ], 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0], 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute([
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, RA, 1, 1, 1, RA,
+  ], 4));
+  geo.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
 
   const ring = new THREE.Group();
   scene.add(ring);
-  const geo = new THREE.PlaneGeometry(W, Hc);
+  const pending = [];
   const cards = items.map((p, i) => {
     const a = (i / N) * Math.PI * 2;
     const pivot = new THREE.Group();
     pivot.rotation.y = a;
-    const mat = new THREE.MeshBasicMaterial({ color: 0x2e4b3c, transparent: true });
+    const mat = new THREE.MeshBasicMaterial({ color: 0x2e4b3c, transparent: true, vertexColors: true });
     const card = new THREE.Mesh(geo, mat);
     card.position.z = R;
-    const refl = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x2e4b3c, transparent: true, opacity: 0.32, alphaMap: fadeTex, side: THREE.DoubleSide, depthWrite: false }));
-    refl.scale.y = -1;
-    refl.position.y = -Hc - 0.06;
-    card.add(refl);
     pivot.add(card);
     ring.add(pivot);
-    loadCard(p, small).then((cv) => {
-      const tex = new THREE.CanvasTexture(cv);
+    loadCard(p, small).then((bmp) => {
+      const tex = new THREE.Texture(bmp);
+      tex.flipY = false; // el ImageBitmap ya viene invertido
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;
-      for (const m of [mat, refl.material]) { m.map = tex; m.color.set(0xffffff); m.needsUpdate = true; }
-      wake();
+      tex.needsUpdate = true;
+      pending.push({ tex, mat });
+      pump();
     }).catch(() => {});
     return { card, a };
   });
 
-  // Pétalos de loto flotando (pocos en móvil).
-  const P = small ? 22 : 70;
+  // Subida a GPU escalonada: una textura por frame del ticker.
+  let pumping = false;
+  function pump() {
+    if (pumping) return;
+    pumping = true;
+    const up = () => {
+      const t = pending.shift();
+      if (t) {
+        renderer.initTexture(t.tex);
+        t.mat.map = t.tex; t.mat.color.set(0xffffff); t.mat.needsUpdate = true;
+        dirty = true;
+        wake();
+      }
+      if (!pending.length) { pumping = false; gsap.ticker.remove(up); precompile(); } // con map cambia el programa
+    };
+    gsap.ticker.add(up);
+  }
+
+  // Pétalos de loto flotando (pocos en móvil). La subida y el reciclado van en el vertex shader.
+  const P = small ? 12 : 35, span = Hc + 2.2;
   const pos = new Float32Array(P * 3), speed = new Float32Array(P);
   for (let i = 0; i < P; i++) {
     const ang = Math.random() * Math.PI * 2, rad = 1 + Math.random() * (R + 2.5);
     pos[i * 3] = Math.cos(ang) * rad;
-    pos[i * 3 + 1] = -Hc / 2 + Math.random() * (Hc + 2.2);
+    pos[i * 3 + 1] = Math.random() * span;
     pos[i * 3 + 2] = Math.sin(ang) * rad;
     speed[i] = 0.05 + Math.random() * 0.12;
   }
   const pGeo = new THREE.BufferGeometry();
   pGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  const petals = new THREE.Points(pGeo, new THREE.PointsMaterial({
+  pGeo.setAttribute('speed', new THREE.BufferAttribute(speed, 1));
+  const pMat = new THREE.PointsMaterial({
     size: small ? 0.09 : 0.075, map: new THREE.CanvasTexture(radial(64, ['rgba(255,220,236,1)', 'rgba(242,166,203,.6)', 'rgba(242,166,203,0)'])),
     transparent: true, depthWrite: false, opacity: 0.9,
-  }));
+  });
+  const uTime = { value: 0 };
+  pMat.onBeforeCompile = (sh) => {
+    sh.uniforms.uTime = uTime;
+    sh.vertexShader = sh.vertexShader
+      .replace('void main() {', `uniform float uTime;\nattribute float speed;\nvoid main() {`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>\ntransformed.y = mod(position.y + speed * uTime, ${span.toFixed(3)}) - ${(Hc / 2).toFixed(3)};`);
+  };
+  const petals = new THREE.Points(pGeo, pMat);
+  petals.frustumCulled = false; // y se calcula en el shader
   scene.add(petals);
 
-  let visible = false, running = false, cur = state.target, idle = 0;
+  let visible = false, running = false, cur = state.target, idle = 0, dirty = true, odd = false;
   function resize() {
     const w = mount.clientWidth, h = mount.clientHeight;
     if (!w || !h) return;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    dirty = true;
     wake();
   }
   new ResizeObserver(resize).observe(mount);
@@ -92,30 +138,35 @@ export function createRing(THREE, { mount, items, small, state, gsap }) {
   const TWO_PI = Math.PI * 2, step = TWO_PI / N;
   function tick(time, dtMs) {
     const dt = Math.min(dtMs, 50) / 1000;
-    cur += (state.target - cur) * (1 - Math.pow(1 - 0.12, dt * 60));
-    const rot = -cur * TWO_PI;
-    ring.rotation.y = rot;
-    for (const c of cards) {
-      let d = Math.atan2(Math.sin(c.a + rot), Math.cos(c.a + rot));
-      const k = Math.max(0, 1 - Math.abs(d) / step);
-      const s = 1 + 0.14 * k * k;
-      c.card.scale.set(s, s, 1);
-      c.card.position.y = 0.12 * k * k;
+    uTime.value += dt;
+    const d0 = state.target - cur;
+    if (Math.abs(d0) > 1e-5) {
+      cur += d0 * (1 - Math.pow(1 - 0.12, dt * 60));
+      const rot = -cur * TWO_PI;
+      ring.rotation.y = rot;
+      for (const c of cards) {
+        const d = Math.atan2(Math.sin(c.a + rot), Math.cos(c.a + rot));
+        const k = Math.max(0, 1 - Math.abs(d) / step);
+        const s = 1 + 0.14 * k * k;
+        c.card.scale.set(s, s, 1);
+        c.card.position.y = 0.12 * k * k;
+      }
+      dirty = true;
     }
-    const y = pGeo.attributes.position.array;
-    for (let i = 0; i < P; i++) {
-      y[i * 3 + 1] += speed[i] * dt;
-      if (y[i * 3 + 1] > Hc / 2 + 2.2) y[i * 3 + 1] = -Hc / 2;
-    }
-    pGeo.attributes.position.needsUpdate = true;
     petals.rotation.y += dt * 0.03;
-    renderer.render(scene, camera);
+    // Anillo quieto: solo se mueven los pétalos (lentos) => basta con 30 fps.
+    odd = !odd;
+    if (dirty || odd) { renderer.render(scene, camera); dirty = false; }
     if (!visible && ++idle > 2) stop();
   }
   function start() { if (!running) { running = true; idle = 0; gsap.ticker.add(tick); } }
   function stop() { running = false; gsap.ticker.remove(tick); }
-  function wake() { if (visible) start(); else if (!running) renderer.render(scene, camera); }
+  function wake() { dirty = true; if (visible) start(); } // fuera de pantalla no se dibuja nada
   new IntersectionObserver(([e]) => { visible = e.isIntersecting; if (visible) start(); }).observe(mount);
+
+  // Compila los shaders antes de que la sección se vea (no en mitad del scroll).
+  function precompile() { (renderer.compileAsync ? renderer.compileAsync(scene, camera) : Promise.resolve(renderer.compile(scene, camera))).catch(() => {}); }
+  precompile();
 
   const api = { wake, get rotation() { return ring.rotation.y; } };
   mount.ring = api; // lectura para la prueba automatizada
@@ -134,42 +185,8 @@ function radial(size, stops) {
   return c;
 }
 
-function linear(w, h, top, bottom) {
-  const c = document.createElement('canvas');
-  c.width = w; c.height = h;
-  const g = c.getContext('2d');
-  const grad = g.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, top);
-  grad.addColorStop(1, bottom);
-  g.fillStyle = grad;
-  g.fillRect(0, 0, w, h);
-  return c;
-}
-
-// Tarjeta: foto real a "contain" sobre su propia versión desenfocada, esquinas redondeadas.
+// Tarjeta pre-renderizada (fondo desenfocado + foto contain + esquinas + borde), ver tools/cards.py.
 async function loadCard(p, small) {
-  const img = new Image();
-  img.decoding = 'async';
-  img.src = `assets/img/productos/${p.slug}-${small ? 400 : 720}.webp`;
-  await img.decode();
-  const W = small ? 320 : 576, H = Math.round(W * 1.25), r = W * 0.06;
-  const c = document.createElement('canvas');
-  c.width = W; c.height = H;
-  const g = c.getContext('2d');
-  g.beginPath();
-  g.roundRect ? g.roundRect(0, 0, W, H, r) : g.rect(0, 0, W, H);
-  g.clip();
-  g.fillStyle = '#2E4B3C';
-  g.fillRect(0, 0, W, H);
-  const iw = img.naturalWidth, ih = img.naturalHeight;
-  let s = Math.max(W / iw, H / ih);
-  g.filter = 'blur(16px) brightness(.75)';
-  g.drawImage(img, (W - iw * s) / 2, (H - ih * s) / 2, iw * s, ih * s);
-  g.filter = 'none';
-  s = Math.min(W / iw, H / ih);
-  g.drawImage(img, (W - iw * s) / 2, (H - ih * s) / 2, iw * s, ih * s);
-  g.strokeStyle = 'rgba(251,246,242,.55)';
-  g.lineWidth = 3;
-  g.stroke();
-  return c;
+  const blob = await (await fetch(`assets/img/productos/card-${p.slug}-${small ? 320 : 576}.webp`)).blob();
+  return createImageBitmap(blob, { imageOrientation: 'flipY', premultiplyAlpha: 'none' });
 }
